@@ -90,6 +90,13 @@ struct OverviewView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
     }
 
+    private var hasActiveFilter: Bool {
+        !viewModel.searchText.isEmpty
+            || viewModel.scopeFilter != "all"
+            || viewModel.tierFilter != "all"
+            || viewModel.statusFilter != "all"
+    }
+
     private var filterBar: some View {
         HStack(spacing: 10) {
             TextField("搜索应用名、bundle_id 或路径", text: $viewModel.searchText)
@@ -120,6 +127,16 @@ struct OverviewView: View {
                 }
             }
             .frame(width: 150)
+
+            if hasActiveFilter {
+                Button("重置筛选") {
+                    viewModel.searchText = ""
+                    viewModel.scopeFilter = "all"
+                    viewModel.tierFilter = "all"
+                    viewModel.statusFilter = "all"
+                }
+                .controlSize(.small)
+            }
         }
     }
 
@@ -226,11 +243,60 @@ private struct AppItemCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(isDropTargeted ? Color.accentColor : Color.primary.opacity(0.09), lineWidth: isDropTargeted ? 2 : 1)
+                .stroke(cardBorderColor, lineWidth: cardBorderWidth)
         )
+        .contextMenu {
+            Button("更换图标") {
+                viewModel.pickerTargetApp = item
+            }
+            if !item.iconRef.isEmpty && item.status != .applied {
+                Button("立即应用") {
+                    viewModel.applySingle(item)
+                }
+            }
+            if item.status == .applied || item.status == .fallbackApplied {
+                Button("显式还原默认图标", role: .destructive) {
+                    viewModel.restoreSingle(item)
+                }
+            }
+            Divider()
+            Button("在 Finder 中定位应用") {
+                viewModel.revealInFinder(URL(fileURLWithPath: item.info.appPath))
+            }
+            Button("复制 Bundle ID") {
+                viewModel.copyText(item.info.bundleId, label: "Bundle ID")
+            }
+            Button("查看详情") {
+                viewModel.detailTargetApp = item
+            }
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
+    }
+
+    private var cardBorderColor: Color {
+        if isDropTargeted {
+            return .accentColor
+        }
+        switch item.status {
+        case .applied:
+            return Color.green.opacity(0.38)
+        case .fallbackApplied:
+            return Color.purple.opacity(0.38)
+        default:
+            return Color.primary.opacity(0.09)
+        }
+    }
+
+    private var cardBorderWidth: CGFloat {
+        if isDropTargeted {
+            return 2
+        }
+        if item.status == .applied || item.status == .fallbackApplied {
+            return 1.2
+        }
+        return 1
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

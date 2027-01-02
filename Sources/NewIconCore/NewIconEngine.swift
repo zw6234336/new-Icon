@@ -202,7 +202,13 @@ public final class NewIconEngine: @unchecked Sendable {
 
             items.append(MergedAppItem(info: info, status: status, enabled: enabled, iconRef: iconRef, note: note))
         }
-        return (items, scanResult.ignoredSystemCount, scanResult.ignoredSystemNames)
+        let sortedItems = items.enumerated().sorted { lhs, rhs in
+            if lhs.element.overviewSortRank != rhs.element.overviewSortRank {
+                return lhs.element.overviewSortRank < rhs.element.overviewSortRank
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        return (sortedItems, scanResult.ignoredSystemCount, scanResult.ignoredSystemNames)
     }
 
     public func bindIcon(for app: DockAppInfo, iconRef: String, enabled: Bool = true) throws {
@@ -265,16 +271,51 @@ public final class NewIconEngine: @unchecked Sendable {
     public func applySingle(app: DockAppInfo, iconRef: String, trigger: String = "manual") throws -> AppStatus {
         let start = Date()
         guard let resolved = resolveUsableIcon(for: iconRef) else {
-            throw EngineError.iconFileInvalid("原图标失效且无法找到统一兜底图标")
+            let err = EngineError.iconFileInvalid("原图标失效且无法找到统一兜底图标")
+            updateStateRecord(for: app, status: .failed, sha: "", activeRef: iconRef, note: err.localizedDescription)
+            recordEvent(
+                level: "error",
+                eventType: trigger == "fsevents" ? "auto_restore" : "apply",
+                bundleId: app.bundleId,
+                appName: app.name,
+                tier: app.tier.rawValue,
+                trigger: trigger,
+                result: "failed",
+                durationMs: Int(Date().timeIntervalSince(start) * 1000),
+                message: err.localizedDescription
+            )
+            throw err
         }
         backupIfNeeded(for: app)
-        if app.tier == .direct {
-            try applier.applyDirect(iconURL: resolved.url, toAppPath: app.appPath)
-        } else {
-            try applier.applyPrivilegedBatch(
-                items: [PrivilegedBatchItem(appPath: app.appPath, iconPath: resolved.url.path)],
-                cliExecutableURL: nil
+        do {
+            if app.tier == .direct {
+                try applier.applyDirect(iconURL: resolved.url, toAppPath: app.appPath)
+            } else {
+                try applier.applyPrivilegedBatch(
+                    items: [PrivilegedBatchItem(appPath: app.appPath, iconPath: resolved.url.path)],
+                    cliExecutableURL: nil
+                )
+            }
+        } catch {
+            let failStatus: AppStatus = {
+                if case EngineError.privilegeDenied = error { return .needsAuth }
+                return .failed
+            }()
+            let failResult = failStatus == .needsAuth ? "needs_auth" : "failed"
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            updateStateRecord(for: app, status: failStatus, sha: "", activeRef: iconRef, note: error.localizedDescription)
+            recordEvent(
+                level: failStatus == .needsAuth ? "warn" : "error",
+                eventType: trigger == "fsevents" ? "auto_restore" : "apply",
+                bundleId: app.bundleId,
+                appName: app.name,
+                tier: app.tier.rawValue,
+                trigger: trigger,
+                result: failResult,
+                durationMs: ms,
+                message: error.localizedDescription
             )
+            throw error
         }
         let sha = (try? IconConverter.sha256Hex(ofFile: resolved.url)) ?? ""
         let nextStatus: AppStatus = resolved.usedFallback ? .fallbackApplied : .applied
@@ -308,6 +349,7 @@ public final class NewIconEngine: @unchecked Sendable {
         var appliedCount = 0
         var fallbackCount = 0
         var failedCount = 0
+        var firstAppManagementError: EngineError?
         var privilegedSpecs: [(item: MergedAppItem, url: URL, usedFallback: Bool, effectiveRef: String)] = []
 
         for target in targets {
@@ -338,7 +380,20 @@ public final class NewIconEngine: @unchecked Sendable {
                     )
                 } catch {
                     failedCount += 1
+                    if let engineErr = error as? EngineError, case .appManagementPermissionRequired = engineErr, firstAppManagementError == nil {
+                        firstAppManagementError = engineErr
+                    }
                     updateStateRecord(for: target.info, status: .failed, sha: "", activeRef: target.iconRef, note: error.localizedDescription)
+                    recordEvent(
+                        level: "error",
+                        eventType: trigger == "fsevents" ? "auto_restore" : "apply",
+                        bundleId: target.info.bundleId,
+                        appName: target.info.name,
+                        tier: target.info.tier.rawValue,
+                        trigger: trigger,
+                        result: "failed",
+                        message: error.localizedDescription
+                    )
                 }
             } else {
                 privilegedSpecs.append((target, resolved.url, resolved.usedFallback, resolved.effectiveRef))
@@ -369,16 +424,26 @@ public final class NewIconEngine: @unchecked Sendable {
                 }
             } catch {
                 failedCount += privilegedSpecs.count
+                let isPrivilegeCancel: Bool = {
+                    if case EngineError.privilegeDenied = error { return true }
+                    return false
+                }()
+                if let engineErr = error as? EngineError, case .appManagementPermissionRequired = engineErr, firstAppManagementError == nil {
+                    firstAppManagementError = engineErr
+                }
+                let failStatus: AppStatus = isPrivilegeCancel ? .needsAuth : .failed
+                let failResult = isPrivilegeCancel ? "needs_auth" : "failed"
+                let failLevel = isPrivilegeCancel ? "warn" : "error"
                 for spec in privilegedSpecs {
-                    updateStateRecord(for: spec.item.info, status: .needsAuth, sha: "", activeRef: spec.item.iconRef, note: error.localizedDescription)
+                    updateStateRecord(for: spec.item.info, status: failStatus, sha: "", activeRef: spec.item.iconRef, note: error.localizedDescription)
                     recordEvent(
-                        level: "warn",
+                        level: failLevel,
                         eventType: "apply",
                         bundleId: spec.item.info.bundleId,
                         appName: spec.item.info.name,
                         tier: spec.item.info.tier.rawValue,
                         trigger: trigger,
-                        result: "needs_auth",
+                        result: failResult,
                         message: error.localizedDescription
                     )
                 }
@@ -397,6 +462,9 @@ public final class NewIconEngine: @unchecked Sendable {
             durationMs: ms,
             message: "生效 \(appliedCount) 项，兜底 \(fallbackCount) 项，失败/待授权 \(failedCount) 项。"
         )
+        if let appMgmtErr = firstAppManagementError {
+            throw appMgmtErr
+        }
         return (appliedCount, fallbackCount, failedCount)
     }
 
@@ -602,8 +670,11 @@ public final class NewIconEngine: @unchecked Sendable {
         lock.unlock()
 
         let isFallbackActive = (rec?.lastStatus == .fallbackApplied)
-        let shouldProtect = isFallbackActive || (matched?.enabled == true)
-        guard shouldProtect else { return false }
+        let wasPreviouslyApplied = (rec?.lastStatus == .applied) || isFallbackActive
+        guard wasPreviouslyApplied else { return false }
+        if !isFallbackActive && matched?.enabled != true {
+            return false
+        }
 
         let versionChanged = (rec?.lastBundleVersion.isEmpty == false) && (rec?.lastBundleVersion != info.bundleVersion)
         if hasCustom && !versionChanged {

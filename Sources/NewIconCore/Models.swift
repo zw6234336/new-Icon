@@ -411,6 +411,17 @@ public struct MergedAppItem: Sendable, Equatable, Identifiable {
         self.iconRef = iconRef
         self.note = note
     }
+
+    public var overviewSortRank: Int {
+        switch status {
+        case .applied, .fallbackApplied:
+            return 0
+        case .pendingApply, .needsAuth, .upgradedPending, .failed:
+            return 1
+        case .unbound, .restored:
+            return info.hasCustomIcon ? 2 : 3
+        }
+    }
 }
 
 public struct PrivilegedBatchItem: Codable, Sendable {
@@ -438,6 +449,7 @@ public enum EngineError: Error, LocalizedError, Sendable {
     case iconFileInvalid(String)
     case libraryItemNotFound(String)
     case cannotDeleteActiveFallback(String)
+    case appManagementPermissionRequired(String)
     case privilegeDenied(String)
     case applyFailed(String)
 
@@ -455,6 +467,8 @@ public enum EngineError: Error, LocalizedError, Sendable {
             return "未在图标库中找到指定图标：\(id)"
         case .cannotDeleteActiveFallback(let name):
             return "无法删除当前设为全局兜底的图标「\(name)」，请先将其他图标设为兜底后再删除。"
+        case .appManagementPermissionRequired(let appName):
+            return "缺少 macOS「App 管理」权限，系统拦截了对「\(appName)」的图标写入。请在「系统设置 → 隐私与安全性 → App 管理」中勾选允许 NewIcon（若刚重新安装过 NewIcon，请先取消勾选再重新开启），然后重试。"
         case .privilegeDenied(let detail):
             return "管理员授权未完成或被取消：\(detail)"
         case .applyFailed(let detail):

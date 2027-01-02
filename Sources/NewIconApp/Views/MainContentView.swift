@@ -61,6 +61,20 @@ struct MainContentView: View {
         } message: {
             Text(viewModel.activeAlertMessage ?? "")
         }
+        .alert("需要开启 macOS「App 管理」权限", isPresented: Binding(
+            get: { viewModel.appManagementAlertMessage != nil },
+            set: { if !$0 { viewModel.appManagementAlertMessage = nil } }
+        )) {
+            Button("打开系统设置（App 管理）") {
+                viewModel.openAppManagementSettings()
+                viewModel.appManagementAlertMessage = nil
+            }
+            Button("稍后再说", role: .cancel) {
+                viewModel.appManagementAlertMessage = nil
+            }
+        } message: {
+            Text(viewModel.appManagementAlertMessage ?? "")
+        }
         .confirmationDialog(
             deleteDialogTitle,
             isPresented: Binding(

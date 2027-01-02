@@ -69,6 +69,33 @@ public struct DockScanner: Sendable {
         return (bundleId, version, displayName)
     }
 
+    public static func isPosixWritableByCurrentUser(atPath path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            return false
+        }
+        if st.st_uid == geteuid() {
+            return (st.st_mode & S_IWUSR) != 0
+        }
+        if (st.st_mode & S_IWOTH) != 0 {
+            return true
+        }
+        if (st.st_mode & S_IWGRP) != 0 {
+            if st.st_gid == getegid() {
+                return true
+            }
+            let groupCount = Int(getgroups(0, nil))
+            if groupCount > 0 {
+                var groups = [gid_t](repeating: 0, count: groupCount)
+                let actual = Int(getgroups(Int32(groupCount), &groups))
+                if actual > 0 && groups.prefix(actual).contains(st.st_gid) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func inspectOwnerAndTier(atPath path: String) -> (owner: String, tier: AppTier) {
         var st = stat()
         let ownerText: String
@@ -79,7 +106,7 @@ public struct DockScanner: Sendable {
         } else {
             ownerText = "unknown"
         }
-        let writable = access(path, W_OK) == 0
+        let writable = Self.isPosixWritableByCurrentUser(atPath: path) || (access(path, W_OK) == 0)
         let tier: AppTier = writable ? .direct : .privileged
         return (ownerText, tier)
     }

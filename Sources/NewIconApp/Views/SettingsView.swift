@@ -78,6 +78,14 @@ struct SettingsView: View {
                         Button("清理缓存") { viewModel.clearCache() }
                     }
                 }
+                LabeledContent("macOS「App 管理」权限") {
+                    HStack(spacing: 8) {
+                        Text("替换经公证的第三方应用图标必需")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("打开系统设置") { viewModel.openAppManagementSettings() }
+                    }
+                }
                 LabeledContent("系统保护") {
                     Text("绝不修改 /System/ 与 com.apple.dock.plist（已忽略 \(viewModel.ignoredSystemCount) 个系统应用）")
                         .font(.caption)

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 public protocol IconApplying: Sendable {
@@ -22,8 +23,9 @@ public struct SystemIconApplier: IconApplying, Sendable {
         let image = try IconConverter.loadImage(from: iconURL)
         let ok = NSWorkspace.shared.setIcon(image, forFile: appPath, options: [])
         guard ok else {
-            throw EngineError.applyFailed("NSWorkspace.setIcon 返回失败：\(appPath)")
+            throw Self.diagnoseWriteFailure(appPath: appPath, operation: "NSWorkspace.setIcon")
         }
+        NSWorkspace.shared.noteFileSystemChanged(appPath)
     }
 
     public func restoreDirect(appPath: String) throws {
@@ -32,8 +34,54 @@ public struct SystemIconApplier: IconApplying, Sendable {
         }
         let ok = NSWorkspace.shared.setIcon(nil, forFile: appPath, options: [])
         guard ok else {
-            throw EngineError.applyFailed("NSWorkspace.setIcon(nil) 返回失败：\(appPath)")
+            throw Self.diagnoseWriteFailure(appPath: appPath, operation: "NSWorkspace.setIcon(nil)")
         }
+        NSWorkspace.shared.noteFileSystemChanged(appPath)
+    }
+
+    public static func diagnoseWriteFailure(appPath: String, operation: String) -> EngineError {
+        let appName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+        if !FileManager.default.fileExists(atPath: appPath) {
+            return .applyFailed("目标应用不存在：\(appPath)")
+        }
+        let iconFilePath = (appPath as NSString).appendingPathComponent("Icon\r")
+        errno = 0
+        let fd = open(iconFilePath, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        if fd >= 0 {
+            close(fd)
+            unlink(iconFilePath)
+        } else if errno == EPERM {
+            return .appManagementPermissionRequired(appName)
+        } else if errno == EEXIST {
+            errno = 0
+            let existingFd = open(iconFilePath, O_WRONLY)
+            if existingFd >= 0 {
+                close(existingFd)
+            } else if errno == EPERM {
+                return .appManagementPermissionRequired(appName)
+            }
+        }
+        if DockScanner.isPosixWritableByCurrentUser(atPath: appPath) && access(appPath, W_OK) != 0 {
+            return .appManagementPermissionRequired(appName)
+        }
+        return .applyFailed("\(operation) 返回失败：\(appPath)")
+    }
+
+    public static func classifyPrivilegedError(stderr: String, exitCode: Int32, items: [PrivilegedBatchItem]) -> EngineError {
+        let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("-128")
+            || trimmed.localizedCaseInsensitiveContains("user canceled")
+            || trimmed.contains("用户已取消") {
+            return .privilegeDenied("已取消管理员授权。")
+        }
+        if trimmed.contains("App 管理")
+            || trimmed.localizedCaseInsensitiveContains("Operation not permitted") {
+            let appName = items.first.map {
+                URL(fileURLWithPath: $0.appPath).deletingPathExtension().lastPathComponent
+            } ?? "目标应用"
+            return .appManagementPermissionRequired(appName)
+        }
+        return .applyFailed(trimmed.isEmpty ? "管理员写入失败 (exit \(exitCode))" : trimmed)
     }
 
     public func applyPrivilegedBatch(items: [PrivilegedBatchItem], cliExecutableURL: URL?) throws {
@@ -73,7 +121,7 @@ public struct SystemIconApplier: IconApplying, Sendable {
         if process.terminationStatus != 0 {
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw EngineError.privilegeDenied(errText.isEmpty ? "exit \(process.terminationStatus)" : errText)
+            throw Self.classifyPrivilegedError(stderr: errText, exitCode: process.terminationStatus, items: items)
         }
     }
 

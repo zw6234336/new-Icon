@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import NewIconCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum NavigationTab: String, CaseIterable, Identifiable {
     case overview
@@ -56,6 +57,8 @@ final class AppViewModel: ObservableObject {
     @Published var statusFilter: String = "all"
 
     private var origIconCache: [String: NSImage] = [:]
+    private var libraryImageCache: [String: NSImage] = [:]
+    private var customImageCache: [String: NSImage] = [:]
 
     @Published var librarySearch: String = ""
     @Published var libraryGroup: String = "all"
@@ -71,6 +74,7 @@ final class AppViewModel: ObservableObject {
     @Published var showRestoreAllConfirm: Bool = false
     @Published var keepRulesOnRestoreAll: Bool = true
     @Published var activeAlertMessage: String?
+    @Published var appManagementAlertMessage: String?
 
     private var hasBootstrapped = false
 
@@ -250,18 +254,72 @@ final class AppViewModel: ObservableObject {
         return icon
     }
 
+    var availableLibraryGroups: [String] {
+        var groups: [String] = []
+        var seen = Set<String>()
+        for group in BuiltinIcons.orderedGroups {
+            let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                groups.append(trimmed)
+            }
+        }
+        for item in libraryItems {
+            let trimmed = item.group.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                groups.append(trimmed)
+            }
+        }
+        return groups
+    }
+
+    func libraryCount(inGroup group: String) -> Int {
+        group == "all" ? libraryItems.count : libraryItems.filter { $0.group == group }.count
+    }
+
+    func recommendedLibraryItems(for app: MergedAppItem) -> [IconLibraryItem] {
+        let preferredGroups = IconLibraryStore.recommendedGroups(forAppName: app.info.name, bundleId: app.info.bundleId)
+        let preferredSet = Set(preferredGroups)
+        return libraryItems
+            .filter { preferredSet.contains($0.group) }
+            .sorted { lhs, rhs in
+                let leftIdx = preferredGroups.firstIndex(of: lhs.group) ?? Int.max
+                let rightIdx = preferredGroups.firstIndex(of: rhs.group) ?? Int.max
+                if leftIdx != rightIdx {
+                    return leftIdx < rightIdx
+                }
+                return lhs.name < rhs.name
+            }
+    }
+
     func customPreviewImage(for ref: String) -> NSImage? {
-        guard let url = engine.library.resolveIconURL(ref: ref) else { return nil }
-        return try? IconConverter.loadImage(from: url)
+        if let cached = customImageCache[ref] {
+            return cached
+        }
+        guard let url = engine.library.resolveIconURL(ref: ref),
+              let image = try? IconConverter.loadImage(from: url) else {
+            return nil
+        }
+        customImageCache[ref] = image
+        return image
     }
 
     func libraryPreviewImage(for item: IconLibraryItem) -> NSImage? {
+        let cacheKey = "\(item.filename):\(item.sha256)"
+        if let cached = libraryImageCache[cacheKey] {
+            return cached
+        }
         let url = engine.library.fileURL(for: item)
-        return NSImage(contentsOf: url)
+        guard let image = NSImage(contentsOf: url) else {
+            return nil
+        }
+        libraryImageCache[cacheKey] = image
+        return image
     }
 
     func rescan() {
         origIconCache.removeAll()
+        customImageCache.removeAll()
+        libraryImageCache.removeAll()
         refreshAll()
         engine.recordEvent(
             eventType: "scan",
@@ -274,10 +332,26 @@ final class AppViewModel: ObservableObject {
         showToast("已重新扫描：共 \(apps.count) 个第三方应用（Dock 中 \(dockAppsCount) 个）。")
     }
 
+    func openAppManagementSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func presentError(_ error: Error) {
+        if let engineError = error as? EngineError,
+           case .appManagementPermissionRequired = engineError {
+            appManagementAlertMessage = engineError.localizedDescription
+        } else {
+            activeAlertMessage = error.localizedDescription
+        }
+    }
+
     func applySingle(_ item: MergedAppItem) {
         guard !item.iconRef.isEmpty else { return }
         do {
             let nextStatus = try engine.applySingle(app: item.info, iconRef: item.iconRef)
+            origIconCache.removeValue(forKey: item.info.appPath)
             refreshAll()
             if nextStatus == .fallbackApplied {
                 showToast("原图标已失效，\(item.info.name) 已自动切换为统一兜底图标。")
@@ -285,7 +359,7 @@ final class AppViewModel: ObservableObject {
                 showToast("已无损应用 \(item.info.name) 图标。")
             }
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
             refreshAll()
         }
     }
@@ -300,7 +374,8 @@ final class AppViewModel: ObservableObject {
                 showToast("批量完成：生效 \(result.appliedCount) 项，兜底 \(result.fallbackCount) 项，待授权/失败 \(result.failedCount) 项。")
             }
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
@@ -313,7 +388,8 @@ final class AppViewModel: ObservableObject {
             refreshAll()
             showToast(applyImmediately ? "已绑定并应用 \(app.info.name)。" : "已绑定 \(app.info.name)，等待应用。")
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
@@ -328,7 +404,8 @@ final class AppViewModel: ObservableObject {
             refreshAll()
             showToast("已将「\(item.name)」绑定到 \(targetApps.count) 个应用。")
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
@@ -344,30 +421,36 @@ final class AppViewModel: ObservableObject {
     func removeMapping(_ item: MergedAppItem) {
         do {
             try engine.removeMapping(for: item.info)
+            origIconCache.removeValue(forKey: item.info.appPath)
             refreshAll()
             showToast("已删除映射，\(item.info.name) 已自动切换为统一兜底图标。")
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
     func restoreSingle(_ item: MergedAppItem) {
         do {
             try engine.restoreSingle(app: item.info)
+            origIconCache.removeValue(forKey: item.info.appPath)
             refreshAll()
             showToast("已显式还原 \(item.info.name) 的默认图标。")
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
     func restoreAll() {
         do {
             let count = try engine.restoreAll(keepRulesDisabled: keepRulesOnRestoreAll)
+            origIconCache.removeAll()
             refreshAll()
             showToast("已显式还原 \(count) 个第三方应用。")
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
@@ -385,6 +468,8 @@ final class AppViewModel: ObservableObject {
         if let bindToApp, let first = imported.first {
             try? engine.bindIcon(for: bindToApp.info, iconRef: first.referenceURI, enabled: true)
         }
+        customImageCache.removeAll()
+        libraryImageCache.removeAll()
         refreshAll()
         if !imported.isEmpty {
             showToast("已导入 \(imported.count) 张图标到 icon-library/。")
@@ -399,7 +484,7 @@ final class AppViewModel: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = multiple
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .icns]
+        panel.allowedContentTypes = [.png, .jpeg, .webP, .icns, .applicationBundle]
         panel.prompt = "导入到图标库"
         if panel.runModal() == .OK {
             importFilesToLibrary(urls: panel.urls, bindToApp: bindToApp)
@@ -435,6 +520,8 @@ final class AppViewModel: ObservableObject {
     func restoreBuiltinIcons() {
         do {
             let count = try engine.library.restoreMissingBuiltins()
+            customImageCache.removeAll()
+            libraryImageCache.removeAll()
             refreshAll()
             showToast(count > 0 ? "已恢复 \(count) 套缺失的内置图标。" : "全部 \(BuiltinIcons.allDefinitions.count) 套内置图标均已完整。")
         } catch {
@@ -465,6 +552,8 @@ final class AppViewModel: ObservableObject {
     func deleteLibraryItem(_ item: IconLibraryItem) {
         do {
             let result = try engine.deleteLibraryIcon(id: item.id)
+            customImageCache.removeAll()
+            libraryImageCache.removeAll()
             refreshAll()
             if result.fallbackUpdatedApps.isEmpty {
                 showToast("已从图标库删除「\(result.deleted.name)」。")
@@ -472,7 +561,8 @@ final class AppViewModel: ObservableObject {
                 showToast("已删除「\(result.deleted.name)」，\(result.fallbackUpdatedApps.count) 个受影响应用已自动切换为统一兜底图标。")
             }
         } catch {
-            activeAlertMessage = error.localizedDescription
+            presentError(error)
+            refreshAll()
         }
     }
 
@@ -546,6 +636,13 @@ final class AppViewModel: ObservableObject {
 
     func revealInFinder(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func copyText(_ text: String, label: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        showToast("已复制\(label)")
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

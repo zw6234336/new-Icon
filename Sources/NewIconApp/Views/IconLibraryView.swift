@@ -7,7 +7,9 @@ struct IconLibraryView: View {
     @State private var isDropTargeted = false
 
     private let columns = [GridItem(.adaptive(minimum: 220), spacing: 12)]
-    private let groups = ["all", "AI", "办公", "开发", "运维", "极简", "深海", "暖色", "纸感", "用户导入"]
+    private var groups: [String] {
+        ["all"] + viewModel.availableLibraryGroups
+    }
 
     var body: some View {
         ScrollView {
@@ -98,7 +100,7 @@ struct IconLibraryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("拖放图标文件到此处入库，或点击选择多张本地图片")
                     .font(.subheadline.weight(.medium))
-                Text("支持 .icns / .png / .jpg / .webp")
+                Text("支持 .icns / .png / .jpg / .webp / .app")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -113,16 +115,32 @@ struct IconLibraryView: View {
                 .foregroundStyle(isDropTargeted ? Color.accentColor : Color.primary.opacity(0.2))
         )
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            for provider in providers {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        viewModel.importFilesToLibrary(urls: [url])
-                    }
-                }
-            }
-            return true
+            handleDrop(providers: providers)
         }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+        let collector = DroppedURLCollector()
+        let group = DispatchGroup()
+        for provider in fileProviders {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url {
+                    collector.append(url)
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            let collected = collector.values()
+            guard !collected.isEmpty else { return }
+            Task { @MainActor in
+                viewModel.importFilesToLibrary(urls: collected)
+            }
+        }
+        return true
     }
 
     private var filterBar: some View {
@@ -146,7 +164,8 @@ struct IconLibraryView: View {
                 HStack(spacing: 6) {
                     ForEach(groups, id: \.self) { group in
                         let isSelected = viewModel.libraryGroup == group
-                        let label = group == "all" ? "全部" : group
+                        let count = viewModel.libraryCount(inGroup: group)
+                        let label = group == "all" ? "全部 (\(count))" : "\(group) (\(count))"
                         Button {
                             viewModel.libraryGroup = group
                         } label: {
@@ -246,5 +265,22 @@ struct IconLibraryView: View {
             .padding(.vertical, 1)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
+    }
+}
+
+private final class DroppedURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [URL] = []
+
+    func append(_ url: URL) {
+        lock.lock()
+        storage.append(url)
+        lock.unlock()
+    }
+
+    func values() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
